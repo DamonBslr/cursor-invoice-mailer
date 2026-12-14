@@ -27,13 +27,13 @@ export async function notifyAdminOfSessionFailure(options: {
   }
 
   const subject = scrapeFailed
-    ? "Cursor invoice mailer — billing page loaded without invoices"
+    ? "Cursor invoice mailer — could not read invoices on the billing page"
     : "Cursor invoice mailer — session expired or blocked";
 
   const text = scrapeFailed
     ? [
-        "The Cursor invoice mailer reached the billing page but found no invoice rows.",
-        "The Invoices table headers were visible, so this is not an empty account.",
+        "The Cursor invoice mailer reached the billing page but could not read the invoice rows.",
+        "Nothing was emailed to the invoice recipients in this run.",
         "",
         `Run ID: ${runId}`,
         `Reason: ${error.message}`,

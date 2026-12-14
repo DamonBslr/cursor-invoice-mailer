@@ -12,12 +12,16 @@ export interface InvoiceInfo {
   /** Ledger dedupe key — hash of {@link fingerprint}, not the Stripe view URL. */
   id: string;
   /**
-   * Stable identity from the billing row (date + description + amount).
-   * Stripe hosted-invoice URLs rotate their signed token every load, so
-   * hashing the view URL made the same invoice look new every day.
+   * Stable identity from the billing row: `YYYY-MM-DD|<amount in cents>`
+   * (see {@link invoiceFingerprint}). Stripe hosted-invoice URLs rotate
+   * their signed token every load, and Cursor has changed the row's
+   * display text before ("Oct 02" → "Oct 2", "53.95 USD" → "$53.95", a
+   * "Latest" badge in the date cell), so only parsed values are used.
    */
   fingerprint: string;
-  /** Raw scraped date text, for logging/subject lines. */
+  /** Invoice date as `YYYY-MM-DD`, or null when the date cell couldn't be parsed. */
+  date: string | null;
+  /** Scraped date text (badges stripped when parseable), for logging/subject lines. */
   dateText: string;
   descriptionText: string;
   amountText: string;
@@ -228,13 +232,68 @@ export async function collectBillingDiagnostics(page: Page): Promise<BillingPage
   });
 }
 
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const DATE_PATTERN = /\b([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})(?!\d)/i;
+
+/**
+ * Parses an English "Mon D, YYYY" date out of a billing cell, ignoring any
+ * surrounding badge text (e.g. "Nov 18, 2026Latest"). Returns the ISO date
+ * plus the matched text, or null if no such date is present.
+ */
+export function parseInvoiceDate(text: string): { iso: string; text: string } | null {
+  const match = DATE_PATTERN.exec(text);
+  if (!match) return null;
+  const [matched, monthName = "", day = "", year = ""] = match;
+  const month = MONTHS.indexOf(monthName.toLowerCase()) + 1;
+  if (month === 0) return null;
+  return {
+    iso: `${year}-${String(month).padStart(2, "0")}-${day.padStart(2, "0")}`,
+    text: matched,
+  };
+}
+
+/** Parses "$1,234.56" / "1,234.56 USD" into integer cents, or null if no amount is present. */
+export function parseAmountCents(text: string): number | null {
+  const match = /-?\d[\d,]*(?:\.\d+)?/.exec(text);
+  if (!match) return null;
+  const value = Number(match[0].replace(/,/g, ""));
+  return Number.isFinite(value) ? Math.round(value * 100) : null;
+}
+
 function normalizeInvoicePart(value: string): string {
   return value.replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-/** Stable row identity. Never include the Stripe view URL — those tokens rotate. */
+/**
+ * Stable row identity: `YYYY-MM-DD|<cents>`. Deliberately excludes the
+ * description and any display formatting — Cursor has changed both, which
+ * made every historical invoice look new. Falls back to the normalized raw
+ * text only when the date or amount can't be parsed. Never include the
+ * Stripe view URL — those tokens rotate.
+ */
 export function invoiceFingerprint(dateText: string, descriptionText: string, amountText: string): string {
+  const date = parseInvoiceDate(dateText);
+  const cents = parseAmountCents(amountText);
+  if (date && cents !== null) return `${date.iso}|${cents}`;
   return [dateText, descriptionText, amountText].map(normalizeInvoicePart).filter(Boolean).join("|");
+}
+
+/**
+ * Converts a fingerprint stored by an older ledger (raw
+ * `date|description|amount` text in whatever format the page used at the
+ * time) into the current {@link invoiceFingerprint} form.
+ */
+export function canonicalFingerprint(stored: string): string {
+  const parts = stored.split("|");
+  const date = parseInvoiceDate(parts[0] ?? "");
+  const cents = parts.length > 1 ? parseAmountCents(parts[parts.length - 1] ?? "") : null;
+  return date && cents !== null ? `${date.iso}|${cents}` : stored;
+}
+
+/** ISO date encoded in a current-format fingerprint, or null. */
+export function fingerprintDate(fingerprint: string): string | null {
+  const match = /^(\d{4}-\d{2}-\d{2})\|/.exec(fingerprint);
+  return match?.[1] ?? null;
 }
 
 function invoiceIdFrom(fingerprint: string, dateText: string, index: number): string {
@@ -250,10 +309,12 @@ function invoiceFromParts(
   index: number,
 ): InvoiceInfo {
   const fingerprint = invoiceFingerprint(dateText, descriptionText, amountText);
+  const date = parseInvoiceDate(dateText);
   return {
     id: invoiceIdFrom(fingerprint, dateText, index),
     fingerprint,
-    dateText: dateText || `row-${index}`,
+    date: date?.iso ?? null,
+    dateText: date?.text ?? (dateText || `row-${index}`),
     descriptionText,
     amountText,
     viewUrl,

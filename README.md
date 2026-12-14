@@ -41,7 +41,8 @@ api/cron/invoice-mailer.ts   (Vercel Cron, daily)
    3. navigate to INVOICE_SOURCE_URL
    4. scrape all invoice rows (INVOICE_COUNT=0 means every visible row)
    5. first run after this change: seed existing rows into the ledger (no email)
-   6. skip invoices already recorded in the ledger
+   6. skip invoices already recorded in the ledger; record rows dated before
+      the newest recorded invoice without emailing (format-change safety net)
    7. for each new invoice: download invoice + receipt PDFs
    8. DRY_RUN? → log what would be sent per invoice, stop here
    9. email that invoice's PDFs (one email per invoice)
@@ -255,9 +256,17 @@ emailing) using your configured `MAIL_PROVIDER`.
   page. If the Invoices heading / column headers are visible but no usable
   rows appear, the job errors instead of reporting a successful empty run.
 - Vercel Cron's minimum interval is daily; send-once delivery is achieved
-  by the ledger (one email per invoice fingerprint: date + description +
-  amount), not by the schedule itself. Stripe "View" URLs rotate and are
-  not used as the identity.
+  by the ledger (one email per invoice fingerprint: parsed date + amount in
+  cents, e.g. `2026-11-17|2527`), not by the schedule itself. Stripe "View"
+  URLs rotate and are not used as the identity, and neither is the row's
+  display text: Cursor has changed it before ("Oct 02" → "Oct 2",
+  "53.95 USD" → "$53.95", a "Latest" badge in the date cell), which made
+  every historical invoice look new and re-sent the backlog in daily
+  batches. Older ledger entries are converted to the parsed form on load.
+- As a second guard, an unrecognized row dated **before** the newest
+  invoice already in the ledger is recorded without emailing, and an
+  unrecognized row whose date can't be parsed stops the run (admin alert,
+  nothing emailed) instead of being sent.
   The first run after upgrading seeds every currently visible invoice as
   already sent so historical rows are not emailed.
 - Running a full Chromium browser in a serverless function can exceed the

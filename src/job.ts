@@ -18,7 +18,16 @@ import {
   type InvoiceInfo,
 } from "./browser/invoices.js";
 import { InvoiceScrapeError, SessionAccessError } from "./errors.js";
-import { loadLedger, hasBeenSent, needsSeedMigration, recordSent, seedExistingInvoices, touchLedger } from "./ledger/store.js";
+import {
+  loadLedger,
+  hasBeenSent,
+  needsSeedMigration,
+  newestRecordedDate,
+  recordSent,
+  recordWithoutSending,
+  seedExistingInvoices,
+  touchLedger,
+} from "./ledger/store.js";
 import { notifyAdminOfSessionFailure } from "./mail/admin-alert.js";
 import { createMailer } from "./mail/index.js";
 
@@ -39,7 +48,8 @@ export interface RunJobOptions {
  * The single orchestrator used by both the Vercel Cron route and the local
  * run-once script: load session -> launch browser -> navigate -> scrape all
  * rows -> one-time historical seed if needed -> dedupe against the ledger ->
- * download + email + record each unsent invoice individually. Every
+ * skip rows older than the newest recorded invoice -> download + email +
+ * record each remaining invoice individually. Every
  * network-ish step is wrapped in retry/backoff and logged with a shared runId.
  */
 export async function runJob(options: RunJobOptions = {}): Promise<JobResult> {
@@ -218,12 +228,43 @@ export async function runJob(options: RunJobOptions = {}): Promise<JobResult> {
       };
     }
 
-    const newInvoices = invoices.filter((inv) => !hasBeenSent(ledger, inv.id, inv.fingerprint));
+    const unseen = invoices.filter((inv) => !hasBeenSent(ledger, inv.id, inv.fingerprint));
     const alreadySent = invoices.filter((inv) => hasBeenSent(ledger, inv.id, inv.fingerprint)).map((inv) => inv.id);
+
+    // Without a parseable date we can't tell a new invoice from an old one
+    // whose display text changed — refuse to email rather than risk
+    // re-sending the whole history.
+    const undated = unseen.filter((inv) => !inv.date);
+    if (undated.length > 0) {
+      throw new InvoiceScrapeError(
+        `Could not parse the date of ${undated.length} unrecognized invoice row(s): ` +
+          `${undated.map((inv) => JSON.stringify(inv.dateText)).join(", ")}. ` +
+          `Nothing was emailed. Check INVOICE_DATE_SELECTOR and parseInvoiceDate against the live billing page.`,
+      );
+    }
+
+    // Anything older than the newest invoice we've already handled is
+    // history, not a new invoice (typically a format change on the billing
+    // page). Record it without emailing.
+    const cutoff = newestRecordedDate(ledger);
+    const stale = cutoff ? unseen.filter((inv) => inv.date! < cutoff) : [];
+    const newInvoices = unseen.filter((inv) => !stale.includes(inv));
+
+    let updatedLedger = ledger;
+    if (stale.length > 0) {
+      logger.warn(
+        { cutoff, stale: stale.map((inv) => ({ id: inv.id, fingerprint: inv.fingerprint })) },
+        dryRun
+          ? "DRY_RUN enabled — would record unrecognized older invoices without emailing"
+          : "Recording unrecognized older invoices without emailing",
+      );
+      if (!dryRun) updatedLedger = await recordWithoutSending(ledger, stale, config);
+      alreadySent.push(...stale.map((inv) => inv.id));
+    }
 
     if (newInvoices.length === 0) {
       logger.info({ alreadySent }, "No new invoices since last run — nothing to send");
-      await touchLedger(ledger, config);
+      if (!dryRun) await touchLedger(updatedLedger, config);
       return {
         runId,
         dryRun,
@@ -234,7 +275,6 @@ export async function runJob(options: RunJobOptions = {}): Promise<JobResult> {
     }
 
     const mailer = dryRun ? null : await createMailer(config);
-    let updatedLedger = ledger;
     const sentIds: string[] = [];
 
     for (const invoice of newInvoices) {
